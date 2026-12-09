@@ -1,6 +1,7 @@
 
 const jwt = require("jsonwebtoken");
-const User = require("../models/user");
+const { getClient } = require("../db/supabase");
+const { serializeUser } = require("../db/serializers");
 
 exports.auth = async (req, res, next) => {
   try {
@@ -13,9 +14,27 @@ exports.auth = async (req, res, next) => {
       });
     }
 
-    const p = jwt.verify(token, process.env.JWT_SECRET);
+    let payload;
+    try {
+      payload = jwt.verify(token, process.env.JWT_SECRET);
+    } catch (err) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid or expired token",
+      });
+    }
 
-    const user = await User.findById(p.id).select("-password");
+    const { data: row, error } = await getClient()
+      .from("users")
+      .select("id,name,email,status,role")
+      .eq("id", payload.id)
+      .maybeSingle();
+
+    if (error) {
+      throw error;
+    }
+
+    const user = serializeUser(row);
 
     if (!user) {
       return res.status(401).json({
@@ -34,9 +53,10 @@ exports.auth = async (req, res, next) => {
     req.user = user;
     next();
   } catch (err) {
-    return res.status(401).json({
+    console.error("Authentication lookup failed:", err.message);
+    return res.status(500).json({
       success: false,
-      message: "Invalid or expired token",
+      message: "Unable to verify user",
     });
   }
 };

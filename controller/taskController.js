@@ -1,42 +1,75 @@
-const User = require("../models/user");
-const Task = require("../models/tasks");
+const { getClient } = require("../db/supabase");
+const { serializeTask } = require("../db/serializers");
+
+const taskFields =
+  "*,assignedToUser:users!tasks_assigned_to_fkey(name,email),assignedByUser:users!tasks_assigned_by_fkey(name,email)";
+
 exports.createTask = async (req, res) => {
   try {
-    let checkUserDetails = req.user;
     const { taskName, taskDescription, priority, assignTo } = req.body;
+
     if (!taskName || !taskDescription || !priority || !assignTo) {
       return res.status(400).json({
         success: false,
         message: "Please provide all the required fields",
       });
     }
-    const checkUser = await User.findOne({ _id: assignTo });
-    if (!checkUser) {
+
+    const supabase = getClient();
+    const { data: assignedUser, error: userError } = await supabase
+      .from("users")
+      .select("id,status")
+      .eq("id", assignTo)
+      .maybeSingle();
+
+    if (userError) {
+      throw userError;
+    }
+
+    if (!assignedUser) {
       return res.status(404).json({
         success: false,
         message: "User not found",
       });
     }
-    if (checkUser.status === false) {
+
+    if (!assignedUser.status) {
       return res.status(400).json({
         success: false,
         message: "User is inactive",
       });
     }
-    const createTask = await Task.create({
-      title: taskName,
-      description: taskDescription,
-      priority: priority,
-      assignedTo: assignTo,
-      assignedBy: checkUserDetails._id,
-    });
+
+    const { data: task, error } = await supabase
+      .from("tasks")
+      .insert({
+        title: taskName,
+        description: taskDescription,
+        priority,
+        assigned_to: assignTo,
+        assigned_by: req.user._id,
+      })
+      .select("*")
+      .single();
+
+    if (error) {
+      if (error.code === "23514") {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid task priority",
+        });
+      }
+      throw error;
+    }
+
     return res.status(200).json({
       success: true,
       message: "Task created successfully",
-      data: createTask,
+      data: serializeTask(task),
     });
   } catch (err) {
-    return res.status(404).json({
+    console.error("Create task failed:", err.message);
+    return res.status(500).json({
       success: false,
       message: err.message,
     });
@@ -45,26 +78,25 @@ exports.createTask = async (req, res) => {
 
 exports.getTask = async (req, res) => {
   try {
-    let getAllTasks;
+    let query = getClient().from("tasks").select(taskFields);
 
-    if (req.user.role === "admin") {
-      getAllTasks = await Task.find({})
-        .populate("assignedTo", "name email")
-        .populate("assignedBy", "name email");
-    } else {
-      getAllTasks = await Task.find({
-        assignedTo: req.user._id,
-      })
-        .populate("assignedTo", "name email")
-        .populate("assignedBy", "name email");
+    if (req.user.role !== "admin") {
+      query = query.eq("assigned_to", req.user._id);
+    }
+
+    const { data, error } = await query;
+
+    if (error) {
+      throw error;
     }
 
     return res.status(200).json({
       success: true,
-      data: getAllTasks,
+      data: data.map(serializeTask),
       message: "Tasks fetched successfully",
     });
   } catch (err) {
+    console.error("Fetch tasks failed:", err.message);
     return res.status(500).json({
       success: false,
       message: err.message,
@@ -83,20 +115,26 @@ exports.deleteTask = async (req, res) => {
       });
     }
 
-    // Find the task
-    const checkTask = await Task.findById(taskId);
+    const { data: task, error: lookupError } = await getClient()
+      .from("tasks")
+      .select("id,assigned_to")
+      .eq("id", taskId)
+      .maybeSingle();
 
-    if (!checkTask) {
+    if (lookupError) {
+      throw lookupError;
+    }
+
+    if (!task) {
       return res.status(404).json({
         success: false,
         message: "Task not found",
       });
     }
 
-    // Allow admin to delete any task
     if (
       req.user.role !== "admin" &&
-      checkTask.assignedTo.toString() !== req.user.id
+      task.assigned_to !== req.user._id
     ) {
       return res.status(403).json({
         success: false,
@@ -104,14 +142,18 @@ exports.deleteTask = async (req, res) => {
       });
     }
 
-    // Delete the task
-    await Task.findByIdAndDelete(taskId);
+    const { error } = await getClient().from("tasks").delete().eq("id", taskId);
+
+    if (error) {
+      throw error;
+    }
 
     return res.status(200).json({
       success: true,
       message: "Task deleted successfully",
     });
   } catch (err) {
+    console.error("Delete task failed:", err.message);
     return res.status(500).json({
       success: false,
       message: err.message,
@@ -121,71 +163,79 @@ exports.deleteTask = async (req, res) => {
 
 exports.getAllTaskStats = async (req, res) => {
   try {
-    // Check the logged-in user's role
-    let filter = {};
+    const supabase = getClient();
+    const buildCountQuery = (status) => {
+      let query = supabase
+        .from("tasks")
+        .select("id", { count: "exact", head: true });
 
-    if (req.user.role !== "admin") {
-      filter = {
-        assignedTo: req.user.id,
-      };
+      if (req.user.role !== "admin") {
+        query = query.eq("assigned_to", req.user._id);
+      }
+
+      if (status) {
+        query = query.eq("status", status);
+      }
+
+      return query;
+    };
+
+    const results = await Promise.all([
+      buildCountQuery(),
+      buildCountQuery("pending"),
+      buildCountQuery("in-progress"),
+      buildCountQuery("completed"),
+    ]);
+
+    const failedResult = results.find((result) => result.error);
+    if (failedResult) {
+      throw failedResult.error;
     }
-
-    // Calculate task statistics
-    const totalTasks = await Task.countDocuments(filter);
-
-    const totalPendingTasks = await Task.countDocuments({
-      ...filter,
-      status: "pending",
-    });
-
-    const totalInProgressTasks = await Task.countDocuments({
-      ...filter,
-      status: "in-progress",
-    });
-
-    const totalCompletedTasks = await Task.countDocuments({
-      ...filter,
-      status: "completed",
-    });
 
     return res.status(200).json({
       success: true,
       data: {
-        totalTasks,
-        totalPendingTasks,
-        totalInProgressTasks,
-        totalCompletedTasks,
+        totalTasks: results[0].count,
+        totalPendingTasks: results[1].count,
+        totalInProgressTasks: results[2].count,
+        totalCompletedTasks: results[3].count,
       },
       message: "Task stats fetched successfully",
     });
   } catch (err) {
+    console.error("Fetch task stats failed:", err.message);
     return res.status(500).json({
       success: false,
       message: err.message,
     });
   }
 };
-
 
 exports.getRecentTasks = async (req, res) => {
   try {
-    const filter =
-      req.user.role === "admin"
-        ? {}
-        : { assignedTo: req.user._id };
+    let query = getClient()
+      .from("tasks")
+      .select(taskFields)
+      .order("created_at", { ascending: false })
+      .limit(5);
 
-    const tasks = await Task.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .populate("assignedTo", "name email")
-      .populate("assignedBy", "name email");
+    if (req.user.role !== "admin") {
+      query = query.eq("assigned_to", req.user._id);
+    }
+
+    const { data, error } = await query;
+
+    if (error) {
+      throw error;
+    }
 
     return res.status(200).json({
       success: true,
-      data: tasks,
+      data: data.map(serializeTask),
       message: "Recent 5 tasks fetched successfully",
     });
   } catch (err) {
+    console.error("Fetch recent tasks failed:", err.message);
     return res.status(500).json({
       success: false,
       message: err.message,
@@ -193,12 +243,9 @@ exports.getRecentTasks = async (req, res) => {
   }
 };
 
-
-// Filter Tasks Based on Status
 exports.getTasksByStatus = async (req, res) => {
   try {
     const { status } = req.params;
-
     const allowedStatus = ["pending", "in-progress", "completed"];
 
     if (!allowedStatus.includes(status)) {
@@ -208,24 +255,28 @@ exports.getTasksByStatus = async (req, res) => {
       });
     }
 
-    const filter =
-      req.user.role === "admin"
-        ? { status: status }
-        : {
-            status: status,
-            assignedTo: req.user._id,
-          };
+    let query = getClient()
+      .from("tasks")
+      .select(taskFields)
+      .eq("status", status);
 
-    const tasks = await Task.find(filter)
-      .populate("assignedTo", "name email")
-      .populate("assignedBy", "name email");
+    if (req.user.role !== "admin") {
+      query = query.eq("assigned_to", req.user._id);
+    }
+
+    const { data, error } = await query;
+
+    if (error) {
+      throw error;
+    }
 
     return res.status(200).json({
       success: true,
-      data: tasks,
+      data: data.map(serializeTask),
       message: "Tasks fetched successfully",
     });
   } catch (err) {
+    console.error("Fetch tasks by status failed:", err.message);
     return res.status(500).json({
       success: false,
       message: err.message,
@@ -240,36 +291,58 @@ exports.updateTaskStatus = async (req, res) => {
     const allowedStatus = ["pending", "in-progress", "completed"];
 
     if (!allowedStatus.includes(status)) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Invalid task status" });
+      return res.status(400).json({
+        success: false,
+        message: "Invalid task status",
+      });
     }
 
-    const task = await Task.findById(id);
+    const supabase = getClient();
+    const { data: task, error: lookupError } = await supabase
+      .from("tasks")
+      .select("id,assigned_to")
+      .eq("id", id)
+      .maybeSingle();
+
+    if (lookupError) {
+      throw lookupError;
+    }
+
     if (!task) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Task not found" });
+      return res.status(404).json({
+        success: false,
+        message: "Task not found",
+      });
     }
 
-    if (
-      req.user.role !== "admin" &&
-      task.assignedTo.toString() !== req.user._id.toString()
-    ) {
-      return res
-        .status(403)
-        .json({ success: false, message: "You cannot update this task" });
+    if (req.user.role !== "admin" && task.assigned_to !== req.user._id) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot update this task",
+      });
     }
 
-    task.status = status;
-    await task.save();
+    const { data: updatedTask, error } = await supabase
+      .from("tasks")
+      .update({ status })
+      .eq("id", id)
+      .select("*")
+      .single();
+
+    if (error) {
+      throw error;
+    }
 
     return res.status(200).json({
       success: true,
       message: "Task status updated successfully",
-      data: task,
+      data: serializeTask(updatedTask),
     });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("Update task status failed:", err.message);
+    return res.status(500).json({
+      success: false,
+      message: err.message,
+    });
   }
 };

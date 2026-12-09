@@ -1,6 +1,8 @@
-
-const User = require("../models/user");
+const { getClient } = require("../db/supabase");
+const { serializeUser } = require("../db/serializers");
 const bcrypt = require("bcrypt");
+
+const userFields = "id,name,email,role,status";
 
 exports.createUser = async (req, res) => {
   try {
@@ -20,7 +22,16 @@ exports.createUser = async (req, res) => {
       });
     }
 
-    const existingUser = await User.findOne({ email });
+    const supabase = getClient();
+    const { data: existingUser, error: lookupError } = await supabase
+      .from("users")
+      .select("id")
+      .eq("email", email)
+      .maybeSingle();
+
+    if (lookupError) {
+      throw lookupError;
+    }
 
     if (existingUser) {
       return res.status(409).json({
@@ -30,27 +41,35 @@ exports.createUser = async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
+    const { data: createdUser, error } = await supabase
+      .from("users")
+      .insert({
+        email,
+        name,
+        password: hashedPassword,
+        status: true,
+        role: "user",
+      })
+      .select(userFields)
+      .single();
 
-    const createUser = await User.create({
-      email,
-      name,
-      password: hashedPassword,
-      status: true,
-      role: "user",
-    });
+    if (error) {
+      if (error.code === "23505") {
+        return res.status(409).json({
+          success: false,
+          message: "Email already exists",
+        });
+      }
+      throw error;
+    }
 
     return res.status(201).json({
       success: true,
       message: "User created successfully",
-      data: {
-        _id: createUser._id,
-        name: createUser.name,
-        email: createUser.email,
-        role: createUser.role,
-        status: createUser.status,
-      },
+      data: serializeUser(createdUser),
     });
   } catch (err) {
+    console.error("Create user failed:", err.message);
     return res.status(500).json({
       success: false,
       message: "Internal server error",
@@ -60,14 +79,21 @@ exports.createUser = async (req, res) => {
 
 exports.getAllUsers = async (req, res) => {
   try {
-    const getAllUsers = await User.find().select("-password");
+    const { data, error } = await getClient()
+      .from("users")
+      .select(userFields);
+
+    if (error) {
+      throw error;
+    }
 
     return res.status(200).json({
       success: true,
-      data: getAllUsers,
+      data: data.map(serializeUser),
       message: "Users fetched successfully",
     });
   } catch (err) {
+    console.error("Fetch users failed:", err.message);
     return res.status(500).json({
       success: false,
       message: "Internal server error",
@@ -75,45 +101,72 @@ exports.getAllUsers = async (req, res) => {
   }
 };
 
+const setUserStatus = async (req, res, status) => {
+  if (req.user.role !== "admin") {
+    return res.status(403).json({
+      success: false,
+      message: `Only admin can ${status ? "unblock" : "block"} users`,
+    });
+  }
+
+  const { id } = req.params;
+  const supabase = getClient();
+  const { data: existingUser, error: lookupError } = await supabase
+    .from("users")
+    .select("id,role")
+    .eq("id", id)
+    .maybeSingle();
+
+  if (lookupError) {
+    throw lookupError;
+  }
+
+  if (!existingUser) {
+    return res.status(404).json({
+      success: false,
+      message: "User not found",
+    });
+  }
+
+  if (existingUser.role === "admin") {
+    return res.status(403).json({
+      success: false,
+      message: status
+        ? "Admin accounts cannot be modified"
+        : "Admin accounts cannot be blocked",
+    });
+  }
+
+  const { data: updatedUser, error } = await supabase
+    .from("users")
+    .update({ status })
+    .eq("id", id)
+    .select(userFields)
+    .maybeSingle();
+
+  if (error) {
+    throw error;
+  }
+
+  if (!updatedUser) {
+    return res.status(404).json({
+      success: false,
+      message: "User not found",
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    message: status ? "User unblocked successfully" : "User blocked successfully",
+    data: serializeUser(updatedUser),
+  });
+};
+
 exports.blockUser = async (req, res) => {
   try {
-    if (req.user.role !== "admin") {
-      return res.status(403).json({
-        success: false,
-        message: "Only admin can block users",
-      });
-    }
-
-    const { id } = req.params;
-
-    const checkUser = await User.findById(id);
-
-    if (!checkUser) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
-      });
-    }
-
-    if (checkUser.role === "admin") {
-      return res.status(403).json({
-        success: false,
-        message: "Admin accounts cannot be blocked",
-      });
-    }
-
-    const blockStatus = await User.findByIdAndUpdate(
-      id,
-      { status: false },
-      { new: true }
-    );
-
-    return res.status(200).json({
-      success: true,
-      message: "User blocked successfully",
-      data: blockStatus,
-    });
+    return await setUserStatus(req, res, false);
   } catch (err) {
+    console.error("Block user failed:", err.message);
     return res.status(500).json({
       success: false,
       message: "Internal server error",
@@ -123,43 +176,9 @@ exports.blockUser = async (req, res) => {
 
 exports.unblockUser = async (req, res) => {
   try {
-    if (req.user.role !== "admin") {
-      return res.status(403).json({
-        success: false,
-        message: "Only admin can unblock users",
-      });
-    }
-
-    const { id } = req.params;
-
-    const checkUser = await User.findById(id);
-
-    if (!checkUser) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
-      });
-    }
-
-    if (checkUser.role === "admin") {
-      return res.status(403).json({
-        success: false,
-        message: "Admin accounts cannot be modified",
-      });
-    }
-
-    const unblockStatus = await User.findByIdAndUpdate(
-      id,
-      { status: true },
-      { new: true }
-    );
-
-    return res.status(200).json({
-      success: true,
-      message: "User unblocked successfully",
-      data: unblockStatus,
-    });
+    return await setUserStatus(req, res, true);
   } catch (err) {
+    console.error("Unblock user failed:", err.message);
     return res.status(500).json({
       success: false,
       message: "Internal server error",
@@ -185,29 +204,43 @@ exports.deleteUsers = async (req, res) => {
       });
     }
 
-    const checkUser = await User.findById(id);
+    const supabase = getClient();
+    const { data: existingUser, error: lookupError } = await supabase
+      .from("users")
+      .select("id,role")
+      .eq("id", id)
+      .maybeSingle();
 
-    if (!checkUser) {
+    if (lookupError) {
+      throw lookupError;
+    }
+
+    if (!existingUser) {
       return res.status(404).json({
         success: false,
         message: "User not found",
       });
     }
 
-    if (checkUser.role === "admin") {
+    if (existingUser.role === "admin") {
       return res.status(403).json({
         success: false,
         message: "Admin accounts cannot be deleted",
       });
     }
 
-    await User.findByIdAndDelete(id);
+    const { error } = await supabase.from("users").delete().eq("id", id);
+
+    if (error) {
+      throw error;
+    }
 
     return res.status(200).json({
       success: true,
       message: "User deleted successfully",
     });
   } catch (err) {
+    console.error("Delete user failed:", err.message);
     return res.status(500).json({
       success: false,
       message: "Internal server error",
@@ -226,11 +259,16 @@ exports.updateProfile = async (req, res) => {
       });
     }
 
-    const updatedUser = await User.findByIdAndUpdate(
-      req.user._id,
-      { name },
-      { new: true, runValidators: true }
-    ).select("-password");
+    const { data: updatedUser, error } = await getClient()
+      .from("users")
+      .update({ name })
+      .eq("id", req.user._id)
+      .select(userFields)
+      .maybeSingle();
+
+    if (error) {
+      throw error;
+    }
 
     if (!updatedUser) {
       return res.status(404).json({
@@ -242,9 +280,10 @@ exports.updateProfile = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Profile updated successfully",
-      data: updatedUser,
+      data: serializeUser(updatedUser),
     });
   } catch (err) {
+    console.error("Update profile failed:", err.message);
     return res.status(500).json({
       success: false,
       message: "Internal server error",

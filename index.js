@@ -1,4 +1,6 @@
 
+require("dotenv").config();
+
 const express = require("express");
 const app = express();
 const data = require("./db/db");
@@ -7,10 +9,6 @@ const authRoutes = require("./routes/auth");
 const taskRoutes = require("./routes/task");
 const userRoutes = require("./routes/user");
 const cookieParser = require("cookie-parser");
-
-require("dotenv").config();
-
-data.connect();
 
 app.use(
   cors({
@@ -34,6 +32,16 @@ app.get("/", (req, res) => {
   });
 });
 
-app.listen(process.env.port || 20000, () => {
-  console.log(`APP is running on port ${process.env.port || 20000}`);
-});
+const port = process.env.PORT || process.env.port || 20000;
+
+data
+  .connect()
+  .then(() => {
+    app.listen(port, () => {
+      console.log(`APP is running on port ${port}`);
+    });
+  })
+  .catch((err) => {
+    console.error(err.message);
+    process.exitCode = 1;
+  });
